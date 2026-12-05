@@ -2285,7 +2285,7 @@ static const struct
 	{ "server.vpn_policy", { "link", "block", "off", NULL }, NULL },
 	{ "server.vpn_fail", { "open", "closed", NULL }, NULL },
 	{ "network.votekick_threshold", { "dynamic", "static", NULL }, NULL },
-	{ "server.coop_bsp_switch", { "majority", "anyone", NULL }, NULL },
+	{ "server.coop_bsp_switch", { "majority", "half", "anyone", NULL }, NULL },
 	{ "network.link_share", { "when_needed", "always", "never", NULL }, NULL },
 	{ "network.voice_mode", { "off", "team_proximity", "team_enemy_proximity", "team_global",
 		"team_global_enemy_proximity", NULL }, NULL },

@@ -818,7 +818,7 @@ static struct
 	{ "server.max_machines_per_address", NULL, "0", "128" },
 	{ "server.afk_kick_minutes", NULL, "0", "60" },
 	{ "server.afk_kick_full_minutes", NULL, "2", "60" },
-	{ "server.coop_bsp_switch", "majority|anyone", NULL, NULL },
+	{ "server.coop_bsp_switch", "majority|half|anyone", NULL, NULL },
 	{ "server.coop_bsp_switch_cooldown_seconds", NULL, "0", "300" },
 	{ "server.map_vote_choices", NULL, "2", "8" },
 	{ "server.map_vote_seconds", NULL, "5", "120" },

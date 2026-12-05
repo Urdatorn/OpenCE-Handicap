@@ -3539,13 +3539,13 @@ static boolean players_coop_bsp_switch_majority(
 			crossing[in++] = iterator.datum_index;
 		}
 	}
-	if (in * 2 > total)
+	if (in >= network_coop_bsp_switch_needed(total))
 	{
 		network_coop_note_bsp_switch(global_structure_bsp_index, target->destination_structure_bsp_index, crossing, in);
 		return TRUE;
 	}
 	{
-		long index, more = total / 2 + 1 - in;
+		long index, more = network_coop_bsp_switch_needed(total) - in;
 
 		for (index = 0; index < in; index++)
 			network_coop_tell_bsp_switch_waiting(crossing[index], more, in, total);

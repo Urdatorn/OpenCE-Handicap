@@ -82,6 +82,7 @@ only for most of the living players who are not away (server.coop_bsp_switch
 "majority"), and the ticks after a switch before a zone may switch it again
 (server.coop_bsp_switch_cooldown_seconds; 0 elsewhere) */
 boolean network_coop_bsp_switch_majority(void);
+long network_coop_bsp_switch_needed(long total);
 long network_coop_bsp_switch_cooldown_ticks(void);
 /* host: a player standing in a loading zone that needs more players (more:
 how many; in, total: those in such zones and those who count), or one that

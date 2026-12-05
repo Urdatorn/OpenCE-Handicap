@@ -448,7 +448,7 @@ def default_settings():
                  "before a kick.", "HALO_SERVER_AFK_KICK_FULL_MINUTES", low=2, high=60),
         _setting("server.coop_bsp_switch", "string", "majority", "A co-op loading zone switches once most living "
                  "players cross (\"majority\"), or at the first (\"anyone\").", "HALO_SERVER_COOP_BSP_SWITCH",
-                 choices=["majority", "anyone"]),
+                 choices=["majority", "half", "anyone"]),
         _setting("server.coop_bsp_switch_cooldown_seconds", "integer", 15, "The seconds after a loading zone's "
                  "switch before another may.", "HALO_SERVER_COOP_BSP_SWITCH_COOLDOWN_SECONDS", low=0, high=300),
         _setting("server.vehicle_riding_override_gametype", "boolean", False, "True: on a dedicated server, "

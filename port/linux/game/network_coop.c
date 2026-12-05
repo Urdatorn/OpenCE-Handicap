@@ -2545,6 +2545,17 @@ boolean network_coop_bsp_switch_majority(
 	return coop_host() && halo_server_mode() && strcmp(config_string("server.coop_bsp_switch"), "anyone") != 0;
 }
 
+/* port: how many of the living players who are not away must stand in zones to
+a BSP for a dedicated server to switch to it: more than half, or half with
+"half" (two of four, so a team that splits up does not wait on the others) */
+long network_coop_bsp_switch_needed(
+	long total)
+{
+	if (strcmp(config_string("server.coop_bsp_switch"), "half") == 0)
+		return total > 0 ? (total + 1) / 2 : 1;
+	return total / 2 + 1;
+}
+
 long network_coop_bsp_switch_cooldown_ticks(
 	void)
 {
