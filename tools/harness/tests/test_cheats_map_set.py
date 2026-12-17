@@ -21,7 +21,10 @@ CONTROLS = {
 
 def generated(fault=None):
     source = read('source/game/cheats.c')
-    code = '\n'.join(function(source, name) for name in ('cheats_dispose_from_old_map', 'cheats_note_set'))
+    # (the client's map rules that upstream's cheats_dispose_from_old_map also
+    # releases have their own test, test_cheats_scripts.py)
+    code = 'static void cheats_network_client_scripts_release(void) {}\n' + '\n'.join(
+        function(source, name) for name in ('cheats_map_sets_end', 'cheats_dispose_from_old_map', 'cheats_note_set'))
     if fault:
         before, after, _ = CONTROLS[fault]
         code = mutated(code, before, after)

@@ -651,7 +651,7 @@ int platform_display_resolutions(long *widths, long *heights, int maximum);
 int platform_window_sizes(long *widths, long *heights, int maximum);
 
 #define VIDEO_MAX 64
-#define VIDEO_CHOICES 32
+#define VIDEO_CHOICES 34
 #define VIDEO_ENTRIES 3
 /* the distance between rows: eleven fit above the description at 26 (a guess, not seen on screen) */
 #define VIDEO_ROW_PITCH 26
@@ -659,8 +659,8 @@ int platform_window_sizes(long *widths, long *heights, int maximum);
 enum
 {
 	V_MODE, V_RESOLUTION, V_WINDOW, V_SCALING, V_VSYNC, V_FPS, V_SMOOTH, V_INSTANT,
-	V_SHOW_FPS, V_HUD, V_TEXT, V_WIDE, V_AA, V_TEXFILTER, V_SHADOW, V_PPL, V_MODEL,
-	V_FOV, V_VMFOV, V_VIEWMODELS, V_PASSENGER, V_ARMSHIELD, V_LEGS, V_SHIELDCOLOR,
+	V_SHOW_FPS, V_HUD, V_TEXT, V_WIDE, V_AA, V_TEXFILTER, V_SHADOW, V_PPL, V_MODEL, V_DRAW,
+	V_FOV, V_RETICLE, V_VMFOV, V_VIEWMODELS, V_PASSENGER, V_ARMSHIELD, V_LEGS, V_SHIELDCOLOR,
 	V_OVERSHIELD, V_GLOW, V_GLOWINT, V_HDR, V_HDRDISPLAY, V_TONE, V_PAPER, V_PEAK
 };
 
@@ -699,8 +699,12 @@ static struct settings_row const video_rows[VIDEO_CHOICES] =
 		L"Light models for each pixel, without the facets\r\nof the Xbox's lighting for each vertex.", 1 },
 	{ "display.model_detail", L"MODEL DETAIL:",
 		L"Stock picks models' detail by the Xbox's 480 lines;\r\nnative by this display's; highest, always the best.", 1 },
+	{ "display.draw_distance", L"DRAW DISTANCE:",
+		L"How far the level is drawn, in world units:\r\nDefault 1024 as stock, Medium 2048, High 4096.", 1 },
 	{ "display.fov", L"FOV:",
 		L"On foot, horizontal at 16:9, in degrees.\r\nDefault keeps the stock view.", 2 },
+	{ "display.reticle_scale", L"RETICLE:",
+		L"The reticle's size, in percent of the stock\r\nreticle. Match FOV follows the view.", 2 },
 	{ "display.viewmodel_fov", L"VIEWMODEL FOV:",
 		L"The weapon and hands, horizontal at 16:9.\r\nDefault keeps the weapon's stock view.", 2 },
 	{ "display.viewmodel_visible", L"VIEWMODELS:",
@@ -737,7 +741,7 @@ static wchar_t const *const video_entry_labels[VIDEO_ENTRIES] =
 static wchar_t const *const video_entry_helps[VIDEO_ENTRIES] =
 {
 	L"The HUD, text, anti-aliasing, shadows and\r\nlighting. Step it left or right to open.",
-	L"The field of view and the first-person weapon.\r\nStep it left or right to open.",
+	L"The field of view, the reticle and the\r\nfirst-person weapon. Step it to open.",
 	L"Visual modifiers the stock game does not have,\r\nsuch as the shield glow. Step it to open."
 };
 
@@ -832,6 +836,31 @@ static void video_add_sizes(struct video_choice *choice, long *widths, long *hei
 	}
 }
 
+static void video_reticle_choices(struct video_choice *choice)
+{
+	long percent;
+	char value[24], label[24];
+
+	video_choice_add(choice, "MATCH FOV", "0");
+	for (percent = 50; percent <= 200; percent += 10)
+	{
+		snprintf(label, sizeof(label), "%ld%%", percent);
+		snprintf(value, sizeof(value), "%g", percent / 100.0);
+		video_choice_add(choice, label, value);
+	}
+	if (pc_menu_custom_reticle_size(value, label, sizeof(value)))
+		video_choice_add(choice, label, value);
+}
+
+static void video_draw_distance_choices(struct video_choice *choice)
+{
+	char value[24];
+
+	video_choice_list(choice, "DEFAULT:1024;MEDIUM:2048;HIGH:4096");
+	if (pc_menu_custom_draw_distance(value, sizeof(value)))
+		video_choice_add(choice, value, value);
+}
+
 static void video_choices_read(void)
 {
 	static char const on_off[] = "OFF:false;ON:true";
@@ -866,6 +895,7 @@ static void video_choices_read(void)
 	video_choice_list(&video_choices[V_SHADOW], "128:128;256:256;512:512;1024:1024");
 	video_choice_list(&video_choices[V_PPL], on_off);
 	video_choice_list(&video_choices[V_MODEL], "STOCK:stock;NATIVE:native;HIGHEST:highest");
+	video_draw_distance_choices(&video_choices[V_DRAW]);
 	video_choice_add(&video_choices[V_FOV], "DEFAULT", "0");
 	video_choice_add(&video_choices[V_VMFOV], "DEFAULT", "0");
 	for (degrees = 80; degrees <= 150; degrees += 5)
@@ -873,6 +903,7 @@ static void video_choices_read(void)
 		video_choice_number(&video_choices[V_FOV], degrees);
 		video_choice_number(&video_choices[V_VMFOV], degrees);
 	}
+	video_reticle_choices(&video_choices[V_RETICLE]);
 	video_choice_list(&video_choices[V_VIEWMODELS], on_off);
 	video_choice_list(&video_choices[V_PASSENGER], on_off);
 	video_choice_list(&video_choices[V_ARMSHIELD], on_off);
