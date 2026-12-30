@@ -797,7 +797,7 @@ static char const *const settable_settings[] =
 	"network.public_address", "network.coop_friendly_fire", "network.coop_player_collisions",
 	"network.vehicle_riding", "server.vehicle_riding_override_gametype",
 	"network.coop_ally_friendly_fire", "network.coop_team_wipe", "network.coop_iron", "network.coop_iron_except",
-	"network.shield_effects", "network.fire_origins",
+	"network.shield_effects", "network.allow_shield_look", "network.kill_feed", "network.fire_origins",
 };
 
 /* those of them the owner's console alone changes (the standard input, the
@@ -869,7 +869,7 @@ static struct
 	{ "server.afk_kick_full_minutes", NULL, "2", "60" },
 	{ "server.coop_bsp_switch", "majority|half|anyone", NULL, NULL },
 	{ "server.coop_bsp_switch_cooldown_seconds", NULL, "0", "300" },
-	{ "server.map_vote_choices", NULL, "2", "8" },
+	{ "server.map_vote_choices", NULL, "2", "6" },
 	{ "server.map_vote_seconds", NULL, "5", "120" },
 	{ "network.voice_mode", "off|team_proximity|team_enemy_proximity|team_global|team_global_enemy_proximity", NULL,
 		NULL },
@@ -1224,7 +1224,7 @@ static boolean command_publisher(char const *line, long count, char **words)
 
 	if (!server_master_publisher(public_key, key_id))
 	{
-		say("there is no publisher key (halo --server --keygen makes one; HALO_SERVER_PUBLISHER_KEY holds one)");
+		say("there is no publisher key (--server --keygen makes one; HALO_SERVER_PUBLISHER_KEY holds one)");
 		return FALSE;
 	}
 	for (index = 0; index < SERVER_MASTER_PUBLIC_KEY_SIZE; index++)

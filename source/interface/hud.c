@@ -114,6 +114,8 @@ symbols in this file:
 #include "network_coop.h" /* port: port/linux/game/network_coop.c */
 #include "network_chat.h" /* port: port/linux/game/network_chat.c */
 #include "network_votekick.h" /* port: port/linux/game/network_votekick.c */
+#include "headhunter.h" /* port: port/linux/game/headhunter.c */
+#include "halo_keyboard.h" /* port: port/linux/src/xinput_sdl.c */
 #include "text/font_group.h"
 #include "text/text_group.h"
 #include "units/unit_definitions.h"
@@ -1147,7 +1149,8 @@ static void hud_draw_player_name(
 	real_point3d head_position;
 	real_point3d view_position;
 	real_point2d screen_position;
-	wchar_t name[NUMBEROF(player->name) + 1];
+	/* port: and room for Headhunter's skulls after it */
+	wchar_t name[NUMBEROF(player->name) + 1 + 8];
 	real_argb_color color;
 	rectangle2d bounds;
 	struct font_header *font;
@@ -1198,6 +1201,8 @@ static void hud_draw_player_name(
 	for (index = 0; index < (short)NUMBEROF(player->name); index++)
 		name[index] = player->name[index];
 	name[NUMBEROF(player->name)] = 0;
+	/* port: Headhunter's skulls carried after it, "Guven (4)" */
+	headhunter_name_with_skulls(headhunter_player_skulls(player_index), name, NUMBEROF(name));
 	hud_player_name_color(ally, &color);
 	if (ally)
 	{
@@ -1241,6 +1246,7 @@ static void hud_draw_player_name(
 static void hud_draw_player_names(
 	void)
 {
+	boolean teammates_shown = halo_teammate_names_shown(); /* port: controls.teammate_names */
 	short setting = hud_player_names_setting();
 	long player_index = local_player_get_player_index(render.local_player_index);
 	struct data_iterator iterator;
@@ -1265,7 +1271,8 @@ static void hud_draw_player_names(
 
 		if (iterator.datum_index == player_index || player->unit_index == NONE)
 			continue;
-		if ((ally && setting == _player_names_enemies) || (!ally && setting == _player_names_allies) ||
+		if ((ally && (setting == _player_names_enemies || !teammates_shown)) ||
+			(!ally && setting == _player_names_allies) ||
 			!game_engine_draw_object_in_motion_sensor(player->unit_index))
 		{
 			continue;
@@ -1486,6 +1493,7 @@ void hud_draw_screen(
 	director_perspective perspective = director_get_perspective(render.local_player_index);
 
 	rasterizer_hud_begin();
+	halo_mod_hud_draw(TRUE); /* port: only this view's HUD draws use mod pictures */
 	if (player_index != NONE)
 	{
 		struct player_datum *player = player_get(player_index);
@@ -1553,6 +1561,7 @@ void hud_draw_screen(
 		mcc_hud_view_end(); /* port: no frame choice leaks to another view */
 	}
 
+	halo_mod_hud_draw(FALSE); /* port: subsequent draws use their own textures */
 	rasterizer_hud_end();
 	if (temporary_hud)
 	{

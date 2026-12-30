@@ -22,6 +22,7 @@ Conventions carried over from the Xbox:
 */
 
 #include "xgpu.h"
+#include "hud_hires.h"
 #include "flare_visibility.h"
 #include "shader_prepare.h"
 #include "../game/material_prepare.h"
@@ -350,6 +351,13 @@ float halo_screen_pixel_scale(void)
 	return screen_scale[1];
 }
 
+/* menu lines align to the pixels left after the supersampled image is reduced */
+float halo_screen_line_scale(void)
+{
+	halo_screen_width();
+	return screen_scale[1] / screen_supersampling;
+}
+
 /* display.model_detail: the size a model is measured at to choose its
 level of detail (source/models/models.c).
 
@@ -409,8 +417,7 @@ float halo_model_detail_scale(int level)
 		return 1.0f;
 	if (model_detail == _model_detail_highest && level)
 		return 1.0e6f;
-	halo_screen_width();
-	display_scale = screen_scale[1] / screen_supersampling;
+	display_scale = halo_screen_line_scale();
 	return display_scale > 1.0f ? display_scale : 1.0f;
 }
 
@@ -612,6 +619,12 @@ static struct
 	/* the window's pixels are floating point (display.hdr_output): its
 	pixels are linear, in scRGB's units, the desktop's white sdr_white */
 	BOOL float_window;
+	/* the window has 10 bits a channel (display.color_depth) */
+	BOOL ten_bit_window;
+	/* display.dithering: the back buffer is drawn finer than the window,
+	whose steps a channel (255 or 1023) it is dithered to as it is shown */
+	BOOL dithering;
+	float window_steps;
 	float sdr_white;
 	/* the float window's display has HDR on (platform_video_hdr), as the
 	last frame found */
@@ -625,6 +638,19 @@ static struct
 	GLint maximum_samples;
 #endif
 } hdr;
+
+/* the back buffer's format: with display.color_depth's window or
+display.dithering, 16 bits a channel, which clip at white as the Xbox's 8 do;
+not GL_RGB10_A2, whose 2 bits of alpha are too few for the values the game
+keeps there between passes */
+static GLenum back_buffer_format(void)
+{
+#ifndef HALO_GLES
+	if (!hdr.active && (hdr.ten_bit_window || hdr.dithering))
+		return GL_RGBA16;
+#endif
+	return hdr.active ? GL_RGBA16F : GL_RGBA8;
+}
 
 void halo_screen_ui_offset(unsigned char centered)
 {
@@ -698,6 +724,7 @@ struct vertex_shader_object
 #ifndef HALO_GLES
 	BOOL shadow_model;
 	unsigned int modern_shadow_failed;
+	unsigned int plasma_shadow_failed;
 	/* the vertex array its draws last used, and the streams they had
 	(setup_streams: the layout follows from the two) */
 	struct vertex_array_entry *vertex_array;
@@ -796,6 +823,7 @@ struct program_entry
 #endif
 #ifndef HALO_GLES
 	struct modern_shadow_uniforms modern_shadow;
+	GLint model_detail_blend, uploaded_detail_blend;
 #endif
 	unsigned long long model_lights_serial;
 
@@ -1261,6 +1289,7 @@ static long program_cache_preload_shared(const char *name)
 				!entry->live && !entry->map_program && (entry->map_program = program_cache_read(entry)) != 0)
 			{
 				loaded++;
+				map_loading_pulse();
 			}
 		}
 	}
@@ -1315,6 +1344,7 @@ void program_cache_map_loaded(const char *map_name)
 	}
 	for (index = 0; index < count; index++)
 	{
+		map_loading_cached_programs(index, count);
 		entry = program_cache_find(pairs[index][0], pairs[index][1]);
 		if (!entry || !entry->length || entry->map == program_cache.map)
 			continue;
@@ -1526,6 +1556,9 @@ static void render_targets_evict(void);
 
 /* ---------- the device */
 
+/* one pair per frame in the default queue. With a longer queue, desktop
+glBufferSubData still waits for draws reading the range reused */
+#define STREAM_BUFFER_RING 3
 #ifdef HALO_GLES
 /* Mobile drivers (Mali) keep every orphaned copy of a buffer until the GPU
 is done with it, so a large buffer orphaned each frame costs its size per
@@ -1535,7 +1568,6 @@ last used it (host_gl_wait_frame). A busy frame streams about 5 MB of
 vertices. */
 #define STREAM_BUFFER_SIZE (16 * 1024 * 1024)
 #define INDEX_BUFFER_SIZE (2 * 1024 * 1024)
-#define STREAM_BUFFER_RING 3
 #else
 #define STREAM_BUFFER_SIZE (32 * 1024 * 1024)
 #define INDEX_BUFFER_SIZE (8 * 1024 * 1024)
@@ -1626,11 +1658,10 @@ struct gl_device
 
 	GLuint vertex_array;
 	GLuint stream_buffer;
-#ifdef HALO_GLES
 	GLuint stream_buffers[STREAM_BUFFER_RING];
 	GLuint index_buffers[STREAM_BUFFER_RING];
+	int stream_buffer_count;
 	unsigned long buffer_ring;
-#endif
 	unsigned long stream_offset;
 	GLuint index_buffer;
 #ifndef HALO_GLES
@@ -1800,7 +1831,8 @@ int render_material_prepare_mode(int enabled)
 		}
 		glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_draw_target);
 		glBindRenderbuffer(GL_RENDERBUFFER, previous);
-		prepare_spot_models = config_boolean("display.environment_fixtures") || config_boolean("display.flashlight_shadows");
+		prepare_spot_models = prepare_array &&
+			(config_boolean("display.environment_fixtures") || config_boolean("display.flashlight_shadows"));
 	}
 	if (!enabled)
 	{
@@ -1831,6 +1863,7 @@ int render_material_prepare_mode(int enabled)
 void render_prepare_map(char const *name)
 {
 #ifndef HALO_GLES
+	prepare_spot_models = FALSE;
 	if (device.gl_ready)
 	{
 		shader_prepare_begin(name, program_cache_load, program_cache_store);
@@ -1844,9 +1877,11 @@ void render_prepare_map(char const *name)
 void render_prepare_end(void)
 {
 #ifndef HALO_GLES
+	prepare_spot_models = FALSE;
 	if (device.gl_ready)
 	{
 		shader_prepare_end();
+		xgpu_mcc_decode_dispose();
 		xgpu_texture_names_dispose();
 	}
 #endif
@@ -2444,6 +2479,10 @@ void WINAPI D3DDevice_BlockUntilVerticalBlank(void)
 	/* (the loading screen's last call: its frame, for the next frame's
 	trails) */
 	front_buffer_take();
+	/* The blocking Xbox copy sleeps in cache_copy_get_status. Standalone
+	frames use the loader's 60 Hz clock. Neither needs a second wait. */
+	if (map_loading_active())
+		return;
 
 	vertical_blank_start();
 	pthread_mutex_lock(&vertical_blank_lock);
@@ -2575,6 +2614,11 @@ static void render_target_storage(const struct xgpu_render_target *target)
 	else if (target->format == GL_RGBA16F)
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, (GLsizei)target->gl_width, (GLsizei)target->gl_height, 0,
 			GL_RGBA, GL_HALF_FLOAT, NULL);
+#ifndef HALO_GLES
+	else if (target->format == GL_RGBA16)
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16, (GLsizei)target->gl_width, (GLsizei)target->gl_height, 0,
+			GL_RGBA, GL_UNSIGNED_SHORT, NULL);
+#endif
 	else
 		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, (GLsizei)target->gl_width, (GLsizei)target->gl_height, 0,
 			GL_BGRA, GL_UNSIGNED_BYTE, NULL);
@@ -2663,7 +2707,7 @@ static struct render_target_entry *render_target_get(const D3DSurface *surface)
 	entry->target.gl_height = (unsigned long)(height * scale[1] + 0.5f);
 	entry->screen_buffer = surface->Data == (depth ? device.depth_buffer.Data : device.back_buffer.Data);
 	entry->target.format = depth ? (xgpu_reversed_depth ? GL_DEPTH32F_STENCIL8 : GL_DEPTH24_STENCIL8) :
-		entry->screen_buffer && hdr.active ? GL_RGBA16F : GL_RGBA8;
+		entry->screen_buffer ? back_buffer_format() : GL_RGBA8;
 	/* Textures may already be selected for this draw. Allocating its target
 	 * must not replace the active sampler's input with the output image. */
 	glGetIntegerv(GL_TEXTURE_BINDING_2D, &previous_texture);
@@ -3208,6 +3252,41 @@ static void hdr_calibration_draw(const struct render_target_entry *back_buffer, 
 }
 
 static BOOL bloom_active;
+static BOOL surface_bloom_enabled;
+static unsigned char surface_bloom_lightmap;
+
+void halo_surface_bloom_lightmap(int sand)
+{
+	struct render_target_entry *entry;
+	BOOL has_depth;
+
+	if (!surface_bloom_enabled || !bloom_active || material_preparing)
+		return;
+	if (!surface_bloom_lightmap)
+	{
+		/* Don't allocate or clear a mask until the first sand draw in this view. */
+		if (!sand || !device.render_target || device.render_target->Data != device.back_buffer.Data ||
+			!bind_targets(&has_depth) || !has_depth)
+			return;
+		entry = render_target_get(device.render_target);
+		surface_bloom_enabled = entry && xgpu_post_surface_bloom_begin(gl_state.framebuffer,
+			entry->target.gl_width, entry->target.gl_height, entry->target.samples);
+		xgpu_gl_state_invalidate();
+		if (!surface_bloom_enabled)
+			return;
+	}
+	surface_bloom_lightmap = sand ? _surface_bloom_sand : _surface_bloom_occluder;
+}
+
+void halo_surface_bloom_end(void)
+{
+	if (surface_bloom_lightmap)
+	{
+		xgpu_post_surface_bloom_end(surface_bloom_enabled);
+		xgpu_gl_state_invalidate();
+		surface_bloom_lightmap = _surface_bloom_none;
+	}
+}
 
 /* update the scene's post-processing settings together. With display.hdr
 the back buffer's entries
@@ -3219,7 +3298,11 @@ static void hdr_read(void)
 	float bloom_strength;
 	double exposure;
 	BOOL wanted, supported = TRUE, active;
+#ifndef HALO_GLES
+	BOOL dithering;
+#endif
 	struct render_target_entry *entry;
+	GLenum format = back_buffer_format();
 	int value;
 
 	if (!device.gl_ready || (hdr.read && hdr.read_at == config_changes()))
@@ -3229,13 +3312,18 @@ static void hdr_read(void)
 #ifdef HALO_GLES
 		glGetInternalformativ(GL_RENDERBUFFER, GL_RGBA16F, GL_SAMPLES, 1, &hdr.maximum_samples);
 #else
-		GLint component_type = GL_NONE;
+		GLint component_type = GL_NONE, bits = 0;
 
-		/* (the window's own framebuffer, as display.hdr_output made it) */
+		/* (the window's own framebuffer, as display.hdr_output or
+		display.color_depth made it) */
 		glBindFramebuffer(GL_FRAMEBUFFER, 0);
 		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
 			GL_FRAMEBUFFER_ATTACHMENT_COMPONENT_TYPE, &component_type);
 		hdr.float_window = component_type == GL_FLOAT;
+		glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_BACK_LEFT,
+			GL_FRAMEBUFFER_ATTACHMENT_RED_SIZE, &bits);
+		hdr.ten_bit_window = !hdr.float_window && bits >= 10 && config_integer("display.color_depth") >= 10;
+		hdr.window_steps = bits >= 10 ? 1023.0f : 255.0f;
 		xgpu_gl_state_invalidate();
 #endif
 		hdr.sdr_white = 1.0f;
@@ -3270,6 +3358,10 @@ static void hdr_read(void)
 		bloom_active = xgpu_post_prepare_bloom(active, bloom_strength);
 		xgpu_gl_state_invalidate();
 	}
+	surface_bloom_enabled = bloom_active && config_boolean("display.surface_bloom") &&
+		xgpu_post_prepare_surface_bloom(active);
+	if (!surface_bloom_enabled)
+		xgpu_post_surface_bloom_dispose();
 	/* (logged as it changes) */
 	if (active != hdr.active || wanted != hdr.wanted ||
 		(active && (value != hdr.tone_mapping.curve || (float)exposure != hdr.tone_mapping.exposure)))
@@ -3287,9 +3379,16 @@ static void hdr_read(void)
 	hdr.wanted = wanted;
 	hdr.tone_mapping.curve = value;
 	hdr.tone_mapping.exposure = (float)exposure;
-	if (active == hdr.active)
-		return;
 	hdr.active = active;
+#ifndef HALO_GLES
+	/* (a floating-point window has no steps to dither to) */
+	dithering = config_boolean("display.dithering") && !hdr.float_window && xgpu_post_prepare_hdr();
+	if (dithering != hdr.dithering)
+		platform_log("display: dithering %s (%d-bit window)", dithering ? "on" : "off", hdr.window_steps > 255.0f ? 10 : 8);
+	hdr.dithering = dithering;
+#endif
+	if (back_buffer_format() == format)
+		return;
 	for (entry = render_targets; entry; entry = entry->next)
 	{
 		if (!entry->screen_buffer || entry->target.depth)
@@ -3297,7 +3396,7 @@ static void hdr_read(void)
 		/* (the multisampled renderbuffer takes the format when it is next
 		made: render_target_multisample) */
 		render_target_multisample(&entry->target, 0);
-		entry->target.format = active ? GL_RGBA16F : GL_RGBA8;
+		entry->target.format = back_buffer_format();
 		glBindTexture(GL_TEXTURE_2D, entry->target.texture);
 		render_target_storage(&entry->target);
 	}
@@ -3318,7 +3417,70 @@ static BOOL visibility_readback_gl_ok(const char *phase);
 static GLuint create_sequential_quad_buffer(void);
 #endif
 
-static void gl_initialize(void)
+static BOOL stream_buffer_allocate(GLenum target, GLuint buffer, GLint size)
+{
+#ifndef HALO_GLES
+	GLint bytes = 0;
+#endif
+
+	if (!buffer)
+		return FALSE;
+	glBindBuffer(target, buffer);
+	glBufferData(target, size, NULL, GL_STREAM_DRAW);
+#ifndef HALO_GLES
+	glGetBufferParameteriv(target, GL_BUFFER_SIZE, &bytes);
+	return bytes == size;
+#else
+	return TRUE;
+#endif
+}
+
+static BOOL stream_buffers_initialize(void)
+{
+	int ring;
+#ifndef HALO_GLES
+	const char *vendor = (const char *)glGetString(GL_VENDOR);
+
+	/* (orphaning both buffers each frame can stall firefights on the
+	Radeon RX 9070. It was faster than reuse on the RTX 5070 Ti) */
+	device.stream_buffer_count = vendor && !strcmp(vendor, "ATI Technologies Inc.") ? STREAM_BUFFER_RING : 1;
+#else
+	device.stream_buffer_count = STREAM_BUFFER_RING;
+#endif
+	device.buffer_ring = 0;
+	glGenBuffers(device.stream_buffer_count, device.stream_buffers);
+	glGenBuffers(device.stream_buffer_count, device.index_buffers);
+	for (ring = 0; ring < device.stream_buffer_count; ring++)
+	{
+		if (!stream_buffer_allocate(GL_ARRAY_BUFFER, device.stream_buffers[ring], STREAM_BUFFER_SIZE) ||
+			!stream_buffer_allocate(GL_ELEMENT_ARRAY_BUFFER, device.index_buffers[ring], INDEX_BUFFER_SIZE))
+		{
+			/* (only desktop can fall back to orphaning one pair. ES
+			also indexes its fences and visibility counts by this slot) */
+			int keep = 0;
+
+#ifndef HALO_GLES
+			if (ring)
+				keep = 1;
+#endif
+			glDeleteBuffers(device.stream_buffer_count - keep, device.stream_buffers + keep);
+			glDeleteBuffers(device.stream_buffer_count - keep, device.index_buffers + keep);
+			device.stream_buffer_count = keep;
+			if (!keep)
+			{
+				platform_log("GPU: cannot allocate the vertex and index buffers");
+				return FALSE;
+			}
+			platform_log("GPU: cannot allocate extra vertex and index buffers, using one pair");
+			break;
+		}
+	}
+	device.stream_buffer = device.stream_buffers[0];
+	device.index_buffer = device.index_buffers[0];
+	return TRUE;
+}
+
+static BOOL gl_initialize(void)
 {
 	GLint major = 0, minor = 0;
 	int index;
@@ -3406,30 +3568,12 @@ static void gl_initialize(void)
 #endif
 	glGenVertexArrays(1, &device.vertex_array);
 	glBindVertexArray(device.vertex_array);
-#ifdef HALO_GLES
+	if (!stream_buffers_initialize())
 	{
-		int ring;
-
-		glGenBuffers(STREAM_BUFFER_RING, device.stream_buffers);
-		glGenBuffers(STREAM_BUFFER_RING, device.index_buffers);
-		for (ring = 0; ring < STREAM_BUFFER_RING; ring++)
-		{
-			glBindBuffer(GL_ARRAY_BUFFER, device.stream_buffers[ring]);
-			glBufferData(GL_ARRAY_BUFFER, STREAM_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
-			glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, device.index_buffers[ring]);
-			glBufferData(GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
-		}
-		device.stream_buffer = device.stream_buffers[0];
-		device.index_buffer = device.index_buffers[0];
+		glDeleteVertexArrays(1, &device.vertex_array);
+		return FALSE;
 	}
-#endif
 #ifndef HALO_GLES
-	glGenBuffers(1, &device.stream_buffer);
-	glBindBuffer(GL_ARRAY_BUFFER, device.stream_buffer);
-	glBufferData(GL_ARRAY_BUFFER, STREAM_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
-	glGenBuffers(1, &device.index_buffer);
-	glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, device.index_buffer);
-	glBufferData(GL_ELEMENT_ARRAY_BUFFER, INDEX_BUFFER_SIZE, NULL, GL_STREAM_DRAW);
 	device.sequential_quad_buffer = create_sequential_quad_buffer();
 #endif
 	glGenSamplers(D3DTSS_MAXSTAGES, device.samplers);
@@ -3486,6 +3630,7 @@ static void gl_initialize(void)
 		config_string("debug.gpu_dump_shaders") : NULL;
 	debug_settings.statistics = config_boolean("debug.gpu_stats");
 #ifndef HALO_GLES
+	modern_shadows_set_renderer((const char *)glGetString(GL_VENDOR), (const char *)glGetString(GL_RENDERER));
 	program_cache_initialize();
 	frame_pacing.limit = config_integer("display.frames_in_flight");
 	if (frame_pacing.limit < 0)
@@ -3511,6 +3656,7 @@ static void gl_initialize(void)
 	else
 		anti_aliasing_prepare();
 	hdr_read();
+	return TRUE;
 }
 
 /* what display.anti_aliasing's value needs of the GL context, once there is
@@ -3701,7 +3847,17 @@ HRESULT WINAPI Direct3D_CreateDevice(UINT adapter, D3DDEVTYPE device_type, void 
 		viewport_update_constants();
 
 		if (!config_boolean("debug.null_renderer") && platform_video_initialize(width, height))
-			gl_initialize();
+		{
+			if (!gl_initialize())
+			{
+				if (device.back_buffer.Data)
+					platform_contiguous_free(PLATFORM_PHYSICAL_TO_VIRTUAL(device.back_buffer.Data));
+				if (device.depth_buffer.Data)
+					platform_contiguous_free(PLATFORM_PHYSICAL_TO_VIRTUAL(device.depth_buffer.Data));
+				*returned_device = NULL;
+				return E_OUTOFMEMORY;
+			}
+		}
 		else
 			platform_log("Direct3D: running without a window (nothing is displayed)");
 		device.created = TRUE;
@@ -5106,6 +5262,8 @@ static void program_initialize(struct program_entry *entry, BOOL plasma_model, B
 	entry->model_lights = glGetUniformLocation(entry->program, "model_lights");
 #ifndef HALO_GLES
 	entry->modern_shadow.light = -1;
+	entry->model_detail_blend = modern_shadow ? glGetUniformLocation(entry->program, "model_detail_blend") : -1;
+	entry->uploaded_detail_blend = -1;
 	if (modern_shadow) modern_shadow_uniforms_initialize(entry->program, &entry->modern_shadow);
 #endif
 #ifndef HALO_ANDROID
@@ -5166,9 +5324,29 @@ static void queue_shadow_program(GLuint vertex, GLuint fragment, BOOL plasma)
 	pair->link = 0;
 }
 
+static void prepare_shadow_program(struct shadow_program_pair *pair)
+{
+	struct program_entry *entry = pair->entry;
+	if (pair->link)
+	{
+		entry->program = pair->link;
+		if (!program_finish_link(entry)) return;
+		program_initialize(entry, pair->plasma, TRUE);
+	}
+	if (entry->shadow_draw_prepared) return;
+	state_program(entry->program);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_fbo);
+	glBindVertexArray(prepare_array);
+	glDrawArrays(GL_TRIANGLES, 0, 3);
+	glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_draw_target);
+	xgpu_gl_end_external_pass();
+	entry->shadow_draw_prepared = TRUE;
+}
+
 static void finish_shadow_programs(void)
 {
-	unsigned first, i;
+	struct shadow_program_pair *pending[8];
+	unsigned next = 0, count = 0, completed = 0, i;
 	PFNGLMAXSHADERCOMPILERTHREADSARBPROC threads = NULL;
 	GLint previous_threads = 0;
 	BOOL restore_threads = FALSE;
@@ -5186,52 +5364,41 @@ static void finish_shadow_programs(void)
 		if (restore_threads || !device.shadow_compiler_requested) threads(~0u);
 		device.shadow_compiler_requested = !restore_threads;
 	}
-	/* Keep the driver busy without submitting the whole map's shaders at once. */
-	for (first = 0; first < shadow_pair_count; first += 8)
+	/* Refill each slot as it finishes. One slow link must not drain
+	   the rest of the compiler queue before we submit more work. */
+	while (next < shadow_pair_count || count)
 	{
-		unsigned end = first + 8 < shadow_pair_count ? first + 8 : shadow_pair_count;
-		for (i = first; i < end; i++)
+		while (next < shadow_pair_count && count < sizeof(pending) / sizeof(pending[0]))
 		{
-			struct shadow_program_pair *pair = &shadow_pairs[i];
+			struct shadow_program_pair *pair = &shadow_pairs[next++];
 			struct program_entry *cached = program_get(pair->vertex, pair->fragment, pair->plasma, TRUE, pair);
 			if (cached) pair->entry = cached;
-			map_loading_shadows(.35f + .65f * (float)first / shadow_pair_count);
+			if (pair->entry) pending[count++] = pair;
+			else completed++;
+			if (completed < shadow_pair_count)
+				map_loading_shadows(.35f + .65f * (float)completed / shadow_pair_count);
 		}
-		for (i = first; i < end; i++)
+		if (!count) break;
+		for (i = 0; i < count; i++)
 		{
-			struct shadow_program_pair *pair = &shadow_pairs[i];
-			struct program_entry *entry = pair->entry;
-			float progress = .35f + .65f * (float)i / shadow_pair_count;
-			map_loading_shadows(progress);
-			if (!entry) continue;
-			if (pair->link)
-			{
-				if (threads)
-				{
-					GLint complete = 0;
-					while (!complete)
-					{
-						glGetProgramiv(pair->link, GL_COMPLETION_STATUS_ARB, &complete);
-						if (!complete)
-						{
-							map_loading_shadows(progress);
-							SDL_Delay(1);
-						}
-					}
-				}
-				entry->program = pair->link;
-				if (!program_finish_link(entry)) continue;
-				program_initialize(entry, pair->plasma, TRUE);
-			}
-			if (entry->shadow_draw_prepared) continue;
-			state_program(entry->program);
-			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_fbo);
-			glBindVertexArray(prepare_array);
-			glDrawArrays(GL_TRIANGLES, 0, 3);
-			glBindFramebuffer(GL_DRAW_FRAMEBUFFER, prepare_draw_target);
-			xgpu_gl_end_external_pass();
-			entry->shadow_draw_prepared = TRUE;
+			struct shadow_program_pair *pair = pending[i];
+			GLint complete = 0;
+			if (!pair->link || !threads) break;
+			glGetProgramiv(pair->link, GL_COMPLETION_STATUS_ARB, &complete);
+			if (complete) break;
 		}
+		if (i == count)
+		{
+			map_loading_pulse();
+			SDL_Delay(1);
+			continue;
+		}
+		prepare_shadow_program(pending[i]);
+		count--;
+		memmove(pending + i, pending + i + 1, (count - i) * sizeof(pending[0]));
+		completed++;
+		if (completed < shadow_pair_count)
+			map_loading_shadows(.35f + .65f * (float)completed / shadow_pair_count);
 	}
 	if (restore_threads) threads((GLuint)previous_threads);
 	free(shadow_pairs);
@@ -5242,20 +5409,33 @@ static void finish_shadow_programs(void)
 static void prepare_shadow_models(struct vertex_shader_object *program,
 	struct nv2a_pixel_shader_key key)
 {
-	int variant, plasma;
 	if (!prepare_array || !program->shadow_model) return;
 	key.per_pixel_lighting = (unsigned char)program->plasma_lighting.lights;
-	for (variant = 3; variant <= (prepare_spot_models ? 5 : 3); variant += 2)
-	{
-		key.modern_shadow = (unsigned char)variant;
-		for (plasma = 0; plasma <= (program->plasma_model != 0); plasma++)
-		{
-			key.plasma_model = (unsigned char)plasma;
-			queue_shadow_program(vertex_shader_get(program, FALSE, TRUE, plasma), fragment_shader_get(&key), plasma);
-		}
-	}
+	/* Empty projector and plasma slots leave the light unchanged. Link
+	   the receiver once, even when the lights change between draws. */
+	key.modern_shadow = prepare_spot_models ? 5 : 3;
+	key.plasma_model = (unsigned char)program->plasma_model;
+	queue_shadow_program(vertex_shader_get(program, FALSE, TRUE, program->plasma_model),
+		fragment_shader_get(&key), program->plasma_model);
 }
 #endif
+
+/* A driver can reject the second output. Retry with the same lighting and
+shadows before recording a failure against either of those programs. */
+static struct program_entry *draw_program_link(GLuint vertex, struct nv2a_pixel_shader_key *key, BOOL slots)
+{
+	struct program_entry *entry = program_get(vertex, fragment_shader_get(key), slots, key->modern_shadow != 0, NULL);
+
+	if (!entry && key->surface_bloom)
+	{
+		platform_log("GPU: surface bloom unavailable; retrying the lightmap without its mask");
+		surface_bloom_enabled = FALSE;
+		halo_surface_bloom_end();
+		key->surface_bloom = _surface_bloom_none;
+		entry = program_get(vertex, fragment_shader_get(key), slots, key->modern_shadow != 0, NULL);
+	}
+	return entry;
+}
 
 static BOOL per_pixel_lighting(void);
 static struct program_entry *draw_program_get(struct vertex_shader_object *program, BOOL immediate,
@@ -5264,6 +5444,9 @@ static struct program_entry *draw_program_get(struct vertex_shader_object *progr
 	struct program_entry *entry = NULL;
 	BOOL plasma_model = FALSE;
 	BOOL *failed = &program->lighting_failed;
+#ifndef HALO_GLES
+	unsigned char fallback_shadow;
+#endif
 #ifndef HALO_ANDROID
 	plasma_model = plasma_mask && program->plasma_model;
 	if (plasma_model)
@@ -5280,23 +5463,35 @@ static struct program_entry *draw_program_get(struct vertex_shader_object *progr
 		(modern_shadows_model_mask() || modern_environment_model_active())) key->modern_shadow = 3;
 	/* A driver can reject one combined material. Retry its established
 	   shadow variant without disabling the local lights or the sun. */
-	unsigned char fallback_shadow = key->modern_shadow == 4 ? 0 : key->modern_shadow;
-	if (program->shadow_model && modern_spot_model_active()) key->modern_shadow = 5;
+	fallback_shadow = key->modern_shadow == 4 ? 0 : key->modern_shadow;
+	if (program->shadow_model && ((prepare_spot_models && key->modern_shadow == 3) || modern_spot_model_active()))
+		key->modern_shadow = 5;
 try_shadow_program:
-	if (key->modern_shadow && !(program->modern_shadow_failed & (1U << key->modern_shadow)))
+	if (key->modern_shadow)
 	{
 		BOOL model_shadow = key->modern_shadow == 3 || key->modern_shadow == 5;
 		int lights = model_shadow ? program->plasma_lighting.lights : program->lighting.lights;
 		BOOL lit = lights && !*failed && (per_pixel_lighting() || model_shadow);
+		BOOL slots = plasma_model || (lit && model_shadow && program->plasma_model);
+		unsigned int bit = 1U << key->modern_shadow;
 		key->per_pixel_lighting = lit ? (unsigned char)lights : 0;
-		key->plasma_model = lit ? (unsigned char)plasma_model : 0;
-		entry = program_get(vertex_shader_get(program, immediate, lit, plasma_model), fragment_shader_get(key), plasma_model, TRUE, NULL);
-		if (entry) return entry;
-		/* A failed shadow variant must not disable established lighting or
-		   drop the draw. Retry it only when this shader object is recreated. */
-		program->modern_shadow_failed |= 1U << key->modern_shadow;
-		platform_log("GPU: modern shadow variant %u failed for vertex shader %lu; retaining existing lighting",
-			key->modern_shadow, program->id);
+		/* A driver may reject the extra samplers. Keep the original
+		   receiver available for lights that need no plasma slots. */
+		for (;;)
+		{
+			unsigned int *failures = slots ? &program->plasma_shadow_failed : &program->modern_shadow_failed;
+			if (!(*failures & bit))
+			{
+				key->plasma_model = lit ? (unsigned char)slots : 0;
+				entry = draw_program_link(vertex_shader_get(program, immediate, lit, slots), key, slots);
+				if (entry) return entry;
+				*failures |= bit;
+				platform_log("GPU: modern shadow variant %u failed for vertex shader %lu; retaining existing lighting",
+					key->modern_shadow, program->id);
+			}
+			if (!slots || plasma_model) break;
+			slots = FALSE;
+		}
 	}
 	if (key->modern_shadow == 4 || key->modern_shadow == 5)
 	{
@@ -5312,7 +5507,7 @@ try_shadow_program:
 	{
 		key->per_pixel_lighting = (unsigned char)program->lighting.lights;
 		key->plasma_model = (unsigned char)plasma_model;
-		entry = program_get(vertex_shader_get(program, immediate, TRUE, plasma_model), fragment_shader_get(key), plasma_model, key->modern_shadow != 0, NULL);
+		entry = draw_program_link(vertex_shader_get(program, immediate, TRUE, plasma_model), key, plasma_model);
 		if (!entry)
 		{
 			/* Keep each variant's fallback independent of the other. */
@@ -5324,7 +5519,7 @@ try_shadow_program:
 		}
 	}
 	if (!entry)
-		entry = program_get(vertex_shader_get(program, immediate, FALSE, plasma_model), fragment_shader_get(key), plasma_model, key->modern_shadow != 0, NULL);
+		entry = draw_program_link(vertex_shader_get(program, immediate, FALSE, plasma_model), key, plasma_model);
 	return entry;
 }
 
@@ -5896,6 +6091,13 @@ static void texture_stage_remember(int stage, const D3DBaseTexture *texture, uns
 	entry->sampler_type = sampler_type;
 }
 
+static int drawing_mod_hud;
+
+void halo_mod_hud_draw(int active)
+{
+	drawing_mod_hud = active && config_boolean("display.high_res_hud");
+}
+
 static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale[4][4])
 {
 	/* Bind only after resolving every stage, since texture uploads can
@@ -5909,6 +6111,7 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 		D3DBaseTexture *texture = device.textures[stage];
 		unsigned long mode = stage_texture_mode(stage);
 		const struct texture_stage_entry *remembered;
+		long picture = -1;
 
 		texture_scale[stage][0] = texture_scale[stage][1] = 1.0f;
 		texture_scale[stage][2] = texture_scale[stage][3] = 1.0f;
@@ -5919,7 +6122,12 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 			key->sampler_type[stage] = mode == 0x11 ? _xgpu_sampler_2d : _xgpu_sampler_none;
 			continue;
 		}
-		remembered = material_preparing ? NULL : texture_stage_remembered(stage, texture, memory_watch_serial(), xgpu_texture_lookup_serial());
+		/* A world draw may have remembered this same texture. Only the
+		HUD sees the replacement, and never remembers it for other draws. */
+		if (drawing_mod_hud && !material_preparing)
+			picture = hud_hires_mod_file((const unsigned long *)texture);
+		remembered = material_preparing || picture >= 0 ? NULL :
+			texture_stage_remembered(stage, texture, memory_watch_serial(), xgpu_texture_lookup_serial());
 		if (remembered)
 		{
 			gl_targets[stage] = remembered->target;
@@ -5985,6 +6193,21 @@ static void bind_textures(struct nv2a_pixel_shader_key *key, float texture_scale
 					(const D3DCOLOR *)PLATFORM_PHYSICAL_TO_VIRTUAL(device.palettes[stage]->Data) : NULL;
 
 				gl_texture = xgpu_texture_get((const DWORD *)texture, palette, &gl_target, &description);
+				if (picture >= 0 && gl_texture && gl_target == GL_TEXTURE_2D && description.format != D3DFMT_P8)
+				{
+					GLuint replacement = hud_hires_mod_texture(picture, description.width,
+						description.height, &description.levels);
+
+					if (replacement)
+					{
+						gl_texture = replacement;
+						description.hires = TRUE;
+						description.direct = FALSE;
+						/* A PNG is already in display order, including CE meters. */
+						description.ce_meter_channels = FALSE;
+						description.hires_coverage = description.hires_point_threshold = FALSE;
+					}
+				}
 				if (description.linear)
 				{
 					texture_scale[stage][0] = 1.0f / (float)description.width;
@@ -6469,6 +6692,7 @@ static struct program_entry *prepare_draw(BOOL immediate)
 	key.combiner_state[D3DRS_PSFINALCOMBINERCONSTANT1] = 0;
 	key.texture_modes = D3D__RenderState[D3DRS_PSTEXTUREMODES];
 	key.mcc_bump_attenuation = mcc_environment_shader_active();
+	key.surface_bloom = surface_bloom_lightmap;
 	/* the textures before the targets: a render target the draw samples
 	has its multisampled pixels resolved by a blit (render_target_resolve),
 	which binds framebuffers of its own, and the back buffer can be both
@@ -6544,6 +6768,17 @@ static struct program_entry *prepare_draw(BOOL immediate)
 #endif
 	draw_flush();
 	state_program(entry->program);
+#ifndef HALO_GLES
+	if (entry->model_detail_blend >= 0)
+	{
+		int detail = nv2a_model_detail_blend(&key);
+		if (detail != entry->uploaded_detail_blend)
+		{
+			glUniform1i(entry->model_detail_blend, detail);
+			entry->uploaded_detail_blend = detail;
+		}
+	}
+#endif
 	if (key.source_blend && entry->blend_constant >= 0)
 	{
 		float blend_constant[4];
@@ -6614,9 +6849,10 @@ static struct program_entry *prepare_draw(BOOL immediate)
 		constants_checkpoint_last = 0;
 	}
 #ifndef HALO_ANDROID
-	if (plasma_mask && entry->plasma_model_slots >= 0)
+	if (entry->plasma_model_slots >= 0)
 	{
-		plasma_occlusion_bind_model(&entry->plasma_occlusion, plasma_mask);
+		if (plasma_mask)
+			plasma_occlusion_bind_model(&entry->plasma_occlusion, plasma_mask);
 		if (plasma_mask != entry->uploaded_plasma_mask)
 		{
 			glUniform2f(entry->plasma_model_slots, (plasma_mask & 1) ? 1.0f : 0.0f, (plasma_mask & 2) ? 1.0f : 0.0f);
@@ -9172,7 +9408,8 @@ void halo_screen_bloom(short x0, short y0, short x1, short y1)
 	corners[3] = scaled_pixel(y1, target->scale[1]);
 	render_target_resolve(target);
 	destination = target->samples ? multisample_framebuffer(target->multisample, NULL) : framebuffer_get(target->texture, 0);
-	if (!xgpu_post_bloom(target->texture, destination, target->gl_width, target->gl_height, corners, hdr.active))
+	if (!xgpu_post_bloom(target->texture, destination, target->gl_width, target->gl_height, corners,
+		target->format, hdr.active))
 		bloom_active = FALSE;
 	else if (target->samples && !hdr.active)
 		target->unresolved = TRUE;
@@ -9878,12 +10115,12 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 		glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
 		glClearColor(0.0f, 0.0f, 0.0f, 1.0f);
 		glClear(GL_COLOR_BUFFER_BIT);
-		/* (display.hdr's back buffer, or display.hdr_output's window, by a
-		shader: a blit neither makes the pixels linear nor, on OpenGL ES,
-		converts half floats) */
-		if (!((back_buffer->target.format == GL_RGBA16F || hdr.float_window) &&
+		/* (display.hdr's back buffer, display.hdr_output's window, or
+		display.dithering, by a shader: a blit neither makes the pixels linear
+		nor dithers them nor, on OpenGL ES, converts half floats) */
+		if (!((back_buffer->target.format == GL_RGBA16F || hdr.float_window || hdr.dithering) &&
 			xgpu_post_present(back_buffer->target.texture, x, y, width, height,
-				hdr.float_window ? hdr.sdr_white : 0.0f)))
+				hdr.float_window ? hdr.sdr_white : 0.0f, hdr.dithering ? hdr.window_steps : 0.0f)))
 		{
 			glBindFramebuffer(GL_READ_FRAMEBUFFER, framebuffer_get(back_buffer->target.texture, 0));
 			/* Creating the source framebuffer binds both targets. A cached
@@ -9912,6 +10149,7 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 		frame_pacing_wait();
 		visibility_read_batch();
 #endif
+		hud_hires_mod_end_frame();
 		xgpu_gl_state_invalidate();
 		memory_watch_begin_frame();
 		xgpu_texture_cache_begin_frame();
@@ -9954,14 +10192,17 @@ void WINAPI D3DDevice_Present(CONST RECT *source_rectangle, CONST RECT *destinat
 			}
 			device.ring_test_count[ring] = 0;
 		}
+#else
+		if (++device.buffer_ring == (unsigned long)device.stream_buffer_count)
+			device.buffer_ring = 0;
+#endif
 		device.stream_buffer = device.stream_buffers[device.buffer_ring];
 		device.index_buffer = device.index_buffers[device.buffer_ring];
-		device.stream_offset = 0;
-		device.index_offset = 0;
+		/* (a single pair starts full so its first uploads orphan it) */
+		device.stream_offset = device.stream_buffer_count == 1 ? STREAM_BUFFER_SIZE : 0;
+		device.index_offset = device.stream_buffer_count == 1 ? INDEX_BUFFER_SIZE : 0;
+#ifdef HALO_GLES
 		web_chunks_begin_frame();
-#else
-		device.stream_offset = STREAM_BUFFER_SIZE; /* orphan next frame */
-		device.index_offset = INDEX_BUFFER_SIZE;
 #endif
 	}
 	device.frame++;

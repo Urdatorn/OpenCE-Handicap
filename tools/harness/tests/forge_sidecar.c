@@ -78,6 +78,15 @@ static int s_spawn_count, s_flag_count;
 #define CUSTOM_EDITION_INSTALL_MAP_DIRECTORY "h:\\maps\\"
 #define NUMBEROF(a) (sizeof(a) / sizeof((a)[0]))
 #define custom_edition_install_present() s_install_present
+#define custom_edition_level_name(name) (!strncmp(name, "custom_maps\\", 12))
+static char const *grouped_path;
+static boolean custom_edition_map_file_named(char const *leaf, char *path)
+{
+	if (!grouped_path)
+		return FALSE;
+	strcpy(path, grouped_path);
+	return TRUE;
+}
 #define fopen sidecar_test_fopen
 #include "sidecar_under_test.inc"
 #undef fopen
@@ -145,7 +154,7 @@ static void reset_sidecar_runtime(void)
 
 /* Browser listing names are independent of the wire version and game kind. */
 #define P2P_LISTING_NAME_SIZE 31
-struct p2p_listing { int network_version, kind; char name[32], gametype[32]; };
+struct p2p_listing { int network_version, kind; char name[32], gametype[32]; int master; };
 static void text_to_wide(char const *s, wchar_t *out, size_t cap) { mbstowcs(out, s, cap); }
 static int player_name_clean(wchar_t *s, size_t cap) { return !!*s; }
 static struct forge_sidecar_tag_instance tags[2];
@@ -164,8 +173,8 @@ static void check_round(void)
 {
 	struct scenario_netgame_flag flags[2] = {0};
 	struct player_starting_location original = {0}, *starts;
-	struct p2p_listing games[] = {{44, 0, "Ordinary", "Forge"}, {44, 0xc6, "Editor", ""},
-		{0x4635, 0, "Old", ""}, {0x4636, 0, "New", ""}};
+	struct p2p_listing games[] = {{44, 0, "Ordinary", "Forge", 1}, {44, 0xc6, "Editor", "", 0},
+		{0x4635, 0, "Old", "", 0}, {0x4636, 0, "New", "", 0}};
 	char dir[256], path[512], folder[512];
 	struct scenario_netgame_equipment stock_items[2] = {{{10, 20, 1}, 0}, {{10, 20, 1}, 0}};
 	char const *variant_text = "Base Map: mcc_maps/arena\n[ForgeState]\n"
@@ -225,7 +234,12 @@ static void check_round(void)
 	CHECK(find_mp_level_index(maps, 3, "arena") == 0 &&
 		find_mp_level_index(maps, 3, "custom_maps\\arena") == 1 &&
 		find_mp_level_index(maps, 3, "custom_maps\\variant") == NONE, "base map identity");
-	CHECK(lobby_browser_valid_games(games, 4) == 1 && !strcmp(games[0].name, "Ordinary"), "browser identity");
+	CHECK(lobby_browser_valid_games(games, 4, _master_listings_both) == 1 && !strcmp(games[0].name, "Ordinary"), "browser identity");
+	CHECK(lobby_browser_valid_games(games, 1, _master_listings_masters) == 1, "master listing");
+	CHECK(!lobby_browser_valid_games(games, 1, _master_listings_brokers), "no broker listing");
+	games[0].master = 0;
+	CHECK(!lobby_browser_valid_games(games, 1, _master_listings_masters), "no master listing");
+	CHECK(lobby_browser_valid_games(games, 1, _master_listings_brokers) == 1, "broker listing");
 	remove(path);
 }
 
@@ -389,12 +403,12 @@ int main(int argc, char **argv)
 
 		write_temp_txt(primary_p, bad_v2);
 		write_temp_txt(prev_p, valid_v2);
-		loaded = load_verified_sidecar_for_leaf("arena_prev", &out_sz, &used_prev);
+		loaded = load_verified_sidecar_for_leaf("arena_prev", TRUE, &out_sz, &used_prev);
 		CHECK(loaded != NULL && used_prev == 1, "corrupt primary must fall back to valid .prev");
 		free(loaded);
 
 		write_temp_txt(prev_p, bad_v2);
-		loaded = load_verified_sidecar_for_leaf("arena_prev", &out_sz, &used_prev);
+		loaded = load_verified_sidecar_for_leaf("arena_prev", TRUE, &out_sz, &used_prev);
 		CHECK(loaded == NULL, "both corrupt primary and corrupt .prev must reject cleanly");
 		remove(primary_p);
 		remove(prev_p);
@@ -417,13 +431,25 @@ int main(int argc, char **argv)
 		write_temp_txt(install_map, "[ForgeState]\ninstalled\n");
 		write_temp_txt(stock_map, "[ForgeState]\nstock\n");
 		s_install_present = 1;
-		text = load_verified_sidecar_for_leaf("shared", NULL, NULL);
+		text = load_verified_sidecar_for_leaf("shared", TRUE, NULL, NULL);
 		CHECK(text && strstr(text, "installed"), "the installed sidecar shown in the catalog must win");
 		free(text);
 		s_install_present = 0;
-		text = load_verified_sidecar_for_leaf("shared", NULL, NULL);
+		text = load_verified_sidecar_for_leaf("shared", TRUE, NULL, NULL);
 		CHECK(text && strstr(text, "stock"), "stock sidecar missing without a CE install");
 		free(text);
+		snprintf(folder, sizeof(folder), "%scustom_maps", s_harness_root);
+		harness_mkdir(folder);
+		snprintf(folder, sizeof(folder), "%scustom_maps/Pack", s_harness_root);
+		harness_mkdir(folder);
+		snprintf(path, sizeof(path), "%s/shared.txt", folder);
+		grouped_path = "d:\\custom_maps\\Pack\\shared.map";
+		CHECK(!load_verified_sidecar_for_leaf("shared", TRUE, NULL, NULL), "borrowed an unrelated sidecar");
+		write_temp_txt(path, "[ForgeState]\ngrouped\n");
+		text = load_verified_sidecar_for_leaf("shared", TRUE, NULL, NULL);
+		CHECK(text && strstr(text, "grouped"), "grouped map did not find its own sidecar");
+		free(text);
+		remove(path);
 		remove(install_map);
 		remove(stock_map);
 	}
